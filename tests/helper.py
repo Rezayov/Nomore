@@ -499,4 +499,94 @@ with tempfile.TemporaryDirectory(prefix="nomore-09a-", dir="/tmp") as folder:
         worker.terminate()
         worker.wait(timeout=4)
 
-print("Nomore sandbox passed legacy upgrade, strict mode, real 15s foreground wait, reset, privacy/export/deletion, retention, durable writes, grant-after-commit, Task 09A allowlists, and restart checks.")
+# Exercise real timed expiry without a window, a client poll or another edit.
+with tempfile.TemporaryDirectory(prefix="nomore-expiry-", dir="/tmp") as folder:
+    root = Path(folder)
+    hosts = root / "hosts"
+    endpoint = root / "control.sock"
+    hosts.write_text("127.0.0.1 localhost\n")
+    now = int(time.time())
+    end = now + 3
+    (root / "rules.json").write_text(json.dumps({
+        "sites": ["break.test", "always.test"],
+        "schedule": {"enabled": False, "start": 540, "end": 1020, "days": [0]},
+        "focusUntil": now + 300, "breakUntil": 0, "siteBreaks": {"break.test": end},
+        "dailyLimits": [{"id": "budget", "target": "limited.test", "limitMinutes": 1}],
+    }))
+    today = time.strftime("%Y-%m-%d")
+    balances = root / "daily_balances.json"
+    balances.write_text(json.dumps({"balances": {"limited.test": {
+        "target": "limited.test", "dayKey": today, "consumedMs": 59990,
+        "lastResetKey": today, "lastWallTs": now,
+    }}}))
+    worker = subprocess.Popen([BINARY, "--sandbox", root])
+    try:
+        wait_for_socket(endpoint)
+        state = request(endpoint, {"type": "status"})
+        assert state["blocked"] == ["always.test"]
+        assert "break.test" not in hosts.read_text()
+        monitor = {"type": "monitorStatus", "revision": state["monitorRevision"]}
+        time.sleep(max(0, end + 0.35 - time.time()))
+        assert "break.test" in hosts.read_text(), "protection did not resume autonomously"
+        resumed = request(endpoint, monitor)
+        assert "break.test" in resumed["blocked"]
+        monitor["revision"] = resumed["monitorRevision"]
+        before = balances.stat().st_mtime_ns
+        request(endpoint, {"type": "dailyUsageSample", "targets": [], "eligible": False})
+        assert balances.stat().st_mtime_ns == before, "idle sampling rewrote a balance"
+        sample = {"type": "dailyUsageSample", "targets": ["limited.test"], "eligible": True}
+        request(endpoint, sample)
+        time.sleep(0.05)
+        assert request(endpoint, sample)["exhausted"] == ["limited.test"]
+        assert "limited.test" in request(endpoint, monitor)["blocked"]
+        assert "limited.test" in hosts.read_text()
+    finally:
+        worker.terminate()
+        worker.wait(timeout=4)
+
+print("Nomore sandbox passed legacy upgrade, strict mode, real 15s foreground wait, reset, privacy/export/deletion, retention, durable writes, grant-after-commit, Task 09A allowlists, restart, timed expiry and daily balance checks.")
+
+# Compare the two statistics buckets against a controlled activation and idle gap.
+from energy import fixture
+
+for protected in (False, True):
+    with tempfile.TemporaryDirectory(prefix="nomore-usage-", dir="/tmp") as folder:
+        root = Path(folder)
+        (root / "hosts").write_text("127.0.0.1 localhost\n")
+        (root / "rules.json").write_text(json.dumps(fixture(protected)))
+        endpoint = root / "control.sock"
+        worker = subprocess.Popen([BINARY, "--sandbox", root])
+        try:
+            wait_for_socket(endpoint)
+            state = request(endpoint, dict(type="statsPrefs", collectionMode="custom",
+                                           confirmChoice=True, metrics={"appUsage": True}))
+            revision = state["stats"]["privacyRevision"]
+            def activate(bundle):
+                result = request(endpoint, dict(type="appUsageSample", bundleId=bundle,
+                                 eligible=bool(bundle), privacyRevision=revision, activationAgeMs=0))
+                assert result["ok"]
+
+            def summary():
+                return request(endpoint, dict(type="appUsageSummary", days=7))["usage"]
+
+            activate("com.example.test")
+            time.sleep(0.15)
+            activate("com.example.unlisted")
+            activate(None)
+            saved = summary()
+            assert len(saved["apps"]) == 1 and saved["apps"][0]["visits"] == 1
+            duration = saved["apps"][0]["foregroundMs"]
+            assert 120 <= duration < 2000, duration
+            assert saved["comparison"][int(protected)]["appMs"] == duration
+            assert saved["comparison"][int(not protected)]["observedMs"] == 0
+            assert sum(sum(day["hours"]) for day in saved["days"]) == 1
+            assert request(endpoint, dict(type="performanceSample"))["memoryBytes"] > 0
+            time.sleep(0.1)
+            assert saved == summary()
+            request(endpoint, dict(type="statsPrefs", paused=True, confirmChoice=True))
+            activate("com.example.test")
+            assert saved == summary(), "paused collection accepted a stale sample"
+        finally:
+            worker.terminate()
+            worker.wait(timeout=4)
+print("Passed event-based time, visits, idle gap, privacy pause and both protection buckets.")

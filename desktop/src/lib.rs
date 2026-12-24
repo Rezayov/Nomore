@@ -4,6 +4,7 @@ pub mod gate;
 mod groups;
 pub mod liveness;
 pub mod pending_edits;
+pub mod performance;
 pub mod policy;
 pub mod stats;
 pub mod sudoku;
@@ -23,8 +24,10 @@ use std::{
 
 pub const SERVICE: &str = "/Library/Application Support/Nomore";
 pub const SOCKET: &str = "/var/run/io.github.rezayov.nomore.sock";
-// Version 10 adds opt-in app usage summaries and the Statistics Complete ban shortcut.
-pub const PROTOCOL_VERSION: u64 = 10;
+// v12 scopes exceptions to effective profiles and omits repeated profile bodies in status.
+// v13 adds on-demand performance counters and activation boundaries.
+pub const PROTOCOL_VERSION: u64 = 13;
+pub const MIN_CONTROL_VERSION: u64 = 10;
 pub const SCHEMA_VERSION: u32 = 2;
 pub const MIGRATED_FOCUS_TIME_ID: &str = "migrated-working-hours";
 pub const MIGRATED_FOCUS_TIME_NAME: &str = "Working hours";
@@ -53,8 +56,21 @@ pub fn query(
     stream
         .shutdown(Shutdown::Write)
         .map_err(|e| e.to_string())?;
-    let response: serde_json::Value =
-        serde_json::from_reader(stream.take(200000)).map_err(|e| e.to_string())?;
+    read_response(stream)
+}
+
+// Overlapping schedules can contribute several rules per site and app.
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_response(reader: impl Read) -> Result<serde_json::Value, String> {
+    // Read the bounded response in chunks. Parsing the socket directly makes
+    // serde_json call read once per byte, including on large status replies.
+    let mut bytes = Vec::new();
+    reader.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("Blocker response exceeds the size limit.".into());
+    }
+    let response: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if let Some(error) = response["error"].as_str() {
         return Err(error.into());
     }
@@ -540,6 +556,12 @@ pub struct Rules {
     pub pomodoro: Option<Pomodoro>,
     pub break_until: i64,
     pub site_breaks: BTreeMap<String, i64>,
+    // Legacy grants only have timestamps. New grants also pin the effective
+    // profile per target so an easier unlock cannot open a different rule.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_break_profiles: BTreeMap<String, (String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_break_profiles: Option<BTreeMap<String, (String, u64)>>,
 }
 fn default_blanks() -> u8 {
     8
@@ -585,6 +607,8 @@ impl Default for Rules {
             pomodoro: None,
             break_until: 0,
             site_breaks: BTreeMap::new(),
+            site_break_profiles: BTreeMap::new(),
+            whole_break_profiles: None,
         }
     }
 }
@@ -1102,21 +1126,31 @@ impl Rules {
                 } else {
                     raw_end.min(self.session_end(at).ok_or("This session has ended.")?)
                 };
+                let is_v2 = self.schema_version >= SCHEMA_VERSION || !self.focus_times.is_empty();
+                let resolution = is_v2.then(|| timeline::resolve(self, at, &BTreeSet::new(), &BTreeMap::new()));
                 if let Some(d) = site {
-                    let is_v2 = self.schema_version >= SCHEMA_VERSION || !self.focus_times.is_empty();
-                    if is_v2 {
-                        let snap = timeline::resolve(self, at, &BTreeSet::new(), &BTreeMap::new());
+                    if let Some(snap) = resolution {
                         let Some(res) = snap.targets.iter().find(|t| t.target == d) else {
                             return Err("This site has been removed.".into());
                         };
                         if res.winning_mode == Some(policy::BlockerMode::CompleteBan) {
                             return Err("Complete ban does not allow timed exceptions.".into());
                         }
+                        let key = res.profile_key().ok_or("This target is not currently blocked.")?;
+                        self.site_break_profiles.insert(d.clone(), key);
                     } else if !self.enabled_items(now, d.starts_with("app:")).contains(&d) {
                         return Err("This site has been removed.".into());
                     }
                     self.site_breaks.insert(d, end);
                 } else {
+                    if let Some(snap) = resolution {
+                        if !snap.complete_ban_targets.is_empty() {
+                            return Err("Whole-session breaks are disabled while a Complete ban is active.".into());
+                        }
+                        self.whole_break_profiles = Some(snap.targets.iter()
+                            .filter_map(|t| Some((t.target.clone(), t.profile_key()?)))
+                            .collect());
+                    }
                     self.break_until = end;
                 }
             }
@@ -1346,6 +1380,10 @@ impl Rules {
             }
         }
         self.site_breaks.retain(|_, t| *t > now);
+        self.site_break_profiles.retain(|key, _| self.site_breaks.contains_key(key));
+        if self.break_until <= now {
+            self.whole_break_profiles = None;
+        }
         Ok(())
     }
     pub fn active_pomodoro(&self, now: i64) -> Option<PomodoroState> {
@@ -1643,6 +1681,18 @@ pub fn snapshot_with_state(
 ) -> serde_json::Value {
     let now = Local::now();
     let res = timeline::resolve(rules, now, exhausted_targets, limit_remaining_secs);
+    snapshot_from_resolution(rules, now, &res, ready, problem, stats_view)
+}
+
+/// Use the same instant and resolution for enforcement, overlays and the UI.
+pub fn snapshot_from_resolution(
+    rules: &Rules,
+    now: DateTime<Local>,
+    res: &timeline::ResolutionSnapshot,
+    ready: bool,
+    problem: Option<String>,
+    stats_view: Option<&stats::StatsView>,
+) -> serde_json::Value {
     let scheduled = res.scheduled_active;
     let skipped = rules.skipped_until > now.timestamp() && rules.schedule.active(now);
     let transition = rules.transition(now);
@@ -1678,10 +1728,11 @@ pub fn snapshot_with_state(
         .iter()
         .filter_map(|p| policy::preview_profile(p).ok().map(|pv| (p.id.clone(), pv)))
         .collect();
-    let default_stats = stats::StatsStore::default();
     let session_id = rules.active_session_id(now);
-    let fallback_view = default_stats.view(session_id.as_deref(), &now);
-    let stats_json = stats_view.unwrap_or(&fallback_view);
+    let fallback = stats_view.is_none().then(|| {
+        stats::StatsStore::default().view(session_id.as_deref(), &now)
+    });
+    let stats_json = stats_view.or(fallback.as_ref());
     let strict_active = ready && res.strict_active;
     let strict_continuous = ready && res.strict_continuous;
     let strict_until = if ready { res.strict_until } else { None };
@@ -1728,6 +1779,30 @@ pub fn snapshot_with_state(
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    #[test]
+    fn status_replies_are_read_in_chunks_and_bounded() {
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(buf)
+            }
+        }
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(MAX_RESPONSE_BYTES as usize, b' ');
+        let mut source = Counted { bytes: &bytes, calls: 0 };
+        assert_eq!(read_response(&mut source).unwrap(), serde_json::json!({}));
+        assert!(source.calls < 100, "made {} reads", source.calls);
+        bytes.push(b' ');
+        assert!(read_response(bytes.as_slice()).unwrap_err().contains("size limit"));
+        assert!(read_response(&b"{}x"[..]).is_err());
+        assert_eq!(read_response(&br#"{"error":"offline"}"#[..]).unwrap_err(), "offline");
+    }
+
     #[test]
     fn overnight_shift_belongs_to_start_day() {
         let s = Schedule {

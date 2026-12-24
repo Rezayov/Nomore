@@ -347,15 +347,23 @@ export function StatisticsDashboard({ state, manual, busy, error, act, report, c
         loading = false;
       }
     }
-    load();
+    let timer;
+    function updateVisibility() {
+      clearInterval(timer);
+      if (document.hidden) return;
+      load();
+      if (recording) timer = setInterval(load, 10_000);
+    }
+    updateVisibility();
     window.addEventListener("focus", load);
-    const timer = setInterval(load, 10_000);
+    document.addEventListener("visibilitychange", updateVisibility);
     return () => {
       live = false;
       clearInterval(timer);
       window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", updateVisibility);
     };
-  }, [canLoad, range, revision]);
+  }, [canLoad, recording, range, revision]);
 
   function openBan(e, target) {
     clearError();

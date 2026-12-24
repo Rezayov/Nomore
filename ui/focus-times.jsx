@@ -143,7 +143,7 @@ function dayCoversMinute(ft, weekday, minute, groupId) {
   return !excluded;
 }
 
-function WeeklyOverview({ rules, profilePreviews }) {
+function WeeklyOverview({ rules, profilePreviews, resolvedTargets }) {
   const allTargets = useMemo(() => {
     const set = new Set();
     for (const g of rules?.groups || []) {
@@ -191,7 +191,10 @@ function WeeklyOverview({ rules, profilePreviews }) {
     return winner;
   }
 
-  const nowWinner = activeTarget ? winningAt(nowWeekday, nowMinute) : null;
+  const resolved = resolvedTargets?.find((t) => t.target === activeTarget);
+  const nowWinner = resolved
+    ? resolved.winningProfileName && { profileName: resolved.winningProfileName, ftName: resolved.winningSourceName }
+    : activeTarget ? winningAt(nowWeekday, nowMinute) : null;
 
   return (
     <section className="panel weekly-overview" aria-label="Weekly overview">
@@ -200,10 +203,13 @@ function WeeklyOverview({ rules, profilePreviews }) {
           <strong>Weekly overview</strong>
           <p className="weekly-sub">
             {activeTarget ? (
-              nowWinner ? (
+              resolved?.dailyLimitExhausted ? (
+                <>Daily limit reached for <b>{activeTarget.replace(/^app:/, "")}</b>.</>
+              ) : nowWinner ? (
                 <>
                   Right now, <b>{activeTarget.replace(/^app:/, "")}</b> is protected by{" "}
                   <b>{nowWinner.profileName}</b> ({nowWinner.ftName}).
+                  {resolved?.reason === "break" && " Timed access is active."}
                 </>
               ) : (
                 <>
@@ -1003,6 +1009,7 @@ function FocusTimeEditor({
 
 export function FocusTimes({
   rules,
+  resolvedTargets,
   profilePreviews,
   pendingEdits,
   act,
@@ -1103,7 +1110,7 @@ export function FocusTimes({
         </Button>
       </div>
 
-      <WeeklyOverview rules={rules} profilePreviews={profilePreviews} />
+      <WeeklyOverview rules={rules} profilePreviews={profilePreviews} resolvedTargets={resolvedTargets} />
 
       <div className="blocker-list">
         {focusTimes.length === 0 ? (

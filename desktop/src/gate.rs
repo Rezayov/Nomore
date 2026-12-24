@@ -421,7 +421,7 @@ impl Gate {
                 | Action::DailyLimitDelete { .. }
         );
         let use_protected_dialog = is_v2_action
-            || req["supportsProtectedDialog"] == true
+            || (req["supportsProtectedDialog"] == true && !matches!(action, Action::Break { .. }))
             || (matches!(action, Action::Strict { enabled: false })
                 && rules.schema_version >= crate::SCHEMA_VERSION);
         if use_protected_dialog {
@@ -836,26 +836,27 @@ impl Gate {
         if is_v2 {
             let res = timeline::resolve(rules, at, &BTreeSet::new(), &BTreeMap::new());
             if let Some(target) = &q.target {
-                let tres = res.targets.iter().find(|t| &t.target == target);
-                let now_banned = tres.is_some_and(|t| {
-                    t.daily_limit_exhausted
-                        || t.winning_mode == Some(policy::BlockerMode::CompleteBan)
+                let unchanged = res.targets.iter().find(|t| &t.target == target).is_some_and(|t| {
+                    t.winning_mode == Some(policy::BlockerMode::Reducer)
+                        && t.winning_profile_id.as_ref() == Some(&q.profile_id)
+                        && t.winning_profile_revision == Some(q.profile_revision)
                 });
-                let now_stronger = tres.is_some_and(|t| {
-                    t.winning_minimum_secs.unwrap_or(0) > q.profile_min_secs
-                });
-                if now_banned || now_stronger {
+                if !unchanged {
                     let term = self.terminate_pending(
                         TerminalOutcome::Invalidated,
-                        "A stronger rule took effect before access was granted. Request access again.",
+                        "The active blocker changed before access was granted. Request access again.",
                         now,
                     );
                     return Ok(Decision::Prompt(json!({"challenge": term})));
                 }
-            } else if !res.complete_ban_targets.is_empty() || !res.exhausted_targets.is_empty() {
+            } else if !res.complete_ban_targets.is_empty() || !res.exhausted_targets.is_empty()
+                || res.targets.iter().any(|t| t.blocked && (
+                    t.winning_minimum_secs.unwrap_or(0), t.winning_final_wait_secs.unwrap_or(0)
+                ) > (q.profile_min_secs, q.final_wait_secs))
+            {
                 let term = self.terminate_pending(
                     TerminalOutcome::Invalidated,
-                    "A Complete ban or daily limit took effect before access was granted.",
+                    "A stronger blocker took effect before access was granted.",
                     now,
                 );
                 return Ok(Decision::Prompt(json!({"challenge": term})));

@@ -1,3 +1,4 @@
+import { rates } from "./performance.mjs";
 import { StatisticsView } from "./statistics";
 import React, { useEffect, useState } from "react";
 import { Check, FolderOpen, ArrowLeft } from "lucide-react";
@@ -200,6 +201,7 @@ export function Settings({
   ready,
   installed,
   needsUpdate,
+  helperUpdateAvailable,
   strict,
   strictRecovery,
   browserAccess,
@@ -227,7 +229,7 @@ export function Settings({
         </Button>
       </div>
       <div className="setting-tabs" aria-label="Settings sections">
-        {["App icon", "Colours", "Window", "Blocker", "Privacy", "About"].map((t) => (
+        {["App icon", "Colours", "Window", "Blocker", "Privacy", "Performance", "About"].map((t) => (
           <button key={t} data-guide-target={t === "Privacy" ? "privacy" : undefined} aria-pressed={tab === t} onClick={() => setTab(t)}>
             {t}
           </button>
@@ -349,11 +351,13 @@ export function Settings({
             ))}
           </div>
         </section>
+      ) : tab === "Performance" ? (
+        <PerformancePanel />
       ) : tab === "About" ? (
         <section>
           <h2>Nomore for Mac</h2>
           <div className="panel">
-            <Row label="Independent GPL fork of Fokus" hint="Version 0.6.0 · Manual updates only" />
+            <Row label="Independent GPL fork of Fokus" hint="Version 0.7.0 · Manual updates only" />
             {reopenOnboarding && (
               <Row label="Getting started guide" hint="Preview the timed unlock flow and review permissions without creating statistics.">
                 <Button variant="soft" onClick={reopenOnboarding}>Open guide</Button>
@@ -398,14 +402,18 @@ export function Settings({
                 </Button>
               </Row>
             )}
-            {needsUpdate && (
+            {(needsUpdate || helperUpdateAvailable) && (
               <Row
                 label="Blocker update available"
-                hint="Update the helper to use the current blocker controls. Saved rules are retained."
+                hint={strict
+                  ? "Update the helper after this Strict session ends. Your rules will stay in place."
+                  : helperUpdateAvailable
+                    ? "Update the helper to reduce background CPU use. Your rules will stay in place."
+                    : "Update the helper to use the current blocker controls. Saved rules are retained."}
               >
                 <Button
                   variant="soft"
-                  disabled={busy}
+                  disabled={busy || strict}
                   onClick={() => configure(true)}
                 >
                   Update blocker
@@ -467,16 +475,18 @@ export function Settings({
               hint={
                 ready
                   ? "Close the window to keep blocking in the menu bar. Uninstall the blocker before moving Nomore to Trash."
-                  : "Allow the local helper to apply your block list on this Mac."
+                  : installed
+                    ? "The blocker is offline. Reconnect to restore saved rules and refresh website blocks."
+                    : "Allow the local helper to apply your block list on this Mac."
               }
             >
               <Button
                 variant="soft"
                 color="gray"
                 disabled={busy || strict}
-                onClick={() => configure(!installed)}
+                onClick={() => configure(!ready)}
               >
-                {installed ? "Uninstall blocker" : "Enable blocking"}
+                {ready ? "Uninstall blocker" : installed ? "Reconnect blocker" : "Enable blocking"}
               </Button>
             </Row>
           </div>
@@ -486,8 +496,82 @@ export function Settings({
   );
 }
 
+function PerformancePanel() {
+  const [run, setRun] = useState(0);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!run) return;
+    let live = true;
+    let timer;
+    function cancel() {
+      live = false;
+      clearTimeout(timer);
+    }
+    function visibility() {
+      if (document.hidden) {
+        cancel();
+        setRun(0);
+        setError("Measurement stopped while the window was hidden.");
+      }
+    }
+    async function measure() {
+      try {
+        const first = await invoke("performance_sample");
+        if (!live) return;
+        const start = performance.now();
+        await new Promise(resolve => { timer = setTimeout(resolve, 5000); });
+        if (!live) return;
+        const last = await invoke("performance_sample");
+        if (!live) return;
+        const ms = performance.now() - start;
+        if (ms > 8000 || !first?.app || !last?.app) throw Error();
+        const app = rates(first.app, last.app, ms);
+        if (!app) throw Error();
+        setResult({ ...last, app, helper: rates(first.helper, last.helper, ms), seconds: (ms / 1000).toFixed(1) });
+      } catch {
+        if (live) setError("Couldn’t complete this measurement. Try again with the window open.");
+      } finally {
+        if (live) setRun(0);
+      }
+    }
+    document.addEventListener("visibilitychange", visibility);
+    measure();
+    return () => {
+      cancel();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [run]);
+  return <section className="performance-panel">
+    <h2>Performance</h2>
+    <div className="panel">
+      <Row label="Check resource use" hint="Measure the app and blocker for five seconds. Results stay in this window.">
+        <Button disabled={Boolean(run)} onClick={() => { setError(""); setResult(null); setRun(1); }}>
+          {run ? "Measuring…" : "Measure now"}
+        </Button>
+      </Row>
+      {error && <p role="alert">{error}</p>}
+      {result && <>
+        <table aria-label="Resource use">
+          <thead><tr><th>Process</th><th>CPU</th><th>Memory</th><th>Wakeups</th><th>Writes</th></tr></thead>
+          <tbody>{[["Nomore",result.app],["Blocker",result.helper]].map(([label, sample]) =>
+            <tr key={label}><th>{label}</th>{sample
+              ? [sample.cpu,sample.ram,sample.wakes,sample.writes].map((v,i) => <td key={i}>{v}</td>)
+              : <td colSpan={4}>Unavailable · Check the Blocker tab</td>}</tr>)}</tbody>
+        </table>
+        <p role="status">CPU is averaged over {result.seconds} seconds as a share of one core. Wakeups from idle and disk writes are totals for that interval.</p>
+        <Row label="Power source">{result.battery == null ? "Unknown" : result.battery ? "Battery" : "Power adapter"}</Row>
+        <Row label="Low Power Mode">{result.lowPower ? "On" : "Off"}</Row>
+        <Row label="Browser monitoring">{result.browser}</Row>
+        <Row label="Foreground app tracking">{result.tracking ? "Enabled" : "Inactive"}</Row>
+      </>}
+    </div>
+  </section>;
+}
+
 function WebsiteOverlayCheck({ browserAccess, onRefresh, report }) {
   const [result, setResult] = useState(null);
+  const [resetAppPath, setResetAppPath] = useState(null);
   const [checking, setChecking] = useState(false);
   const [resetting, setResetting] = useState(false);
   // Drop any cached check result whenever live browserAccess changes so a stale
@@ -496,6 +580,7 @@ function WebsiteOverlayCheck({ browserAccess, onRefresh, report }) {
     setResult((prev) =>
       prev && prev.accessibilityAllowed !== browserAccess ? null : prev,
     );
+    if (browserAccess) setResetAppPath(null);
   }, [browserAccess]);
   const allowed = Boolean(result ? result.accessibilityAllowed : browserAccess);
   async function check() {
@@ -513,7 +598,8 @@ function WebsiteOverlayCheck({ browserAccess, onRefresh, report }) {
   async function resetAccess() {
     setResetting(true);
     try {
-      await invoke("reset_browser_access");
+      const path = await invoke("reset_browser_access");
+      setResetAppPath(path);
       setResult(null);
       onRefresh?.();
     } catch (error) {
@@ -523,8 +609,10 @@ function WebsiteOverlayCheck({ browserAccess, onRefresh, report }) {
     }
   }
   let detail;
-  if (result) {
-    if (!allowed) detail = "This copy needs Accessibility approval. If Nomore is already enabled in System Settings after reinstalling, click Reset & request access (or remove the old entry and re-add the app at the path below).";
+  if (!allowed && resetAppPath) {
+    detail = "In Accessibility settings, click +, select this copy of Nomore, and turn on access.";
+  } else if (result) {
+    if (!allowed) detail = "Add this copy of Nomore in Accessibility settings. If an older copy is listed, click Reset Accessibility first.";
     else if (!result.helperConnected) detail = "Accessibility is allowed. Connect the Nomore blocker to apply your website rules.";
     else if (!result.sessionActive) detail = "Accessibility and the blocker are ready. Start a focus session to verify an overlay.";
     else if (!result.blockedSites) detail = "Focus is active with no websites to block. Check which groups are enabled and whether a break is active.";
@@ -546,16 +634,19 @@ function WebsiteOverlayCheck({ browserAccess, onRefresh, report }) {
               <Button variant="soft" disabled={resetting} onClick={() => invoke("open_browser_access_settings").catch(report)}>
                 Open Accessibility
               </Button>
-              <Button variant="outline" color="gray" disabled={resetting} onClick={resetAccess}>
-                {resetting ? "Resetting…" : "Reset & request access"}
+              <Button variant="outline" color="gray" disabled={checking || resetting} onClick={resetAccess}>
+                {resetting ? "Resetting…" : "Reset Accessibility"}
               </Button>
             </>
           )}
         </div>
       </Row>
-      {result && (
-        <Row label={<span role="status">{detail}</span>} hint={allowed ? undefined : result.appPath}>
-          {allowed && <span>{result.readableTabs} readable · {result.visibleOverlays} visible overlays</span>}
+      {detail && (
+        <Row
+          label={<span role="status">{detail}</span>}
+          hint={allowed ? undefined : resetAppPath ?? result?.appPath}
+        >
+          {allowed && result && <span>{result.readableTabs} readable · {result.visibleOverlays} visible overlays</span>}
         </Row>
       )}
     </>

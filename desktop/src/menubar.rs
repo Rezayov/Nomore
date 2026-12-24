@@ -49,7 +49,9 @@ fn ring_alarm(kind: &str) {
         "complete" => "/System/Library/Sounds/Ping.aiff",
         _ => "/System/Library/Sounds/Hero.aiff",
     };
-    let _ = Command::new("/usr/bin/afplay").arg(sound).spawn();
+    std::thread::spawn(move || {
+        let _ = Command::new("/usr/bin/afplay").arg(sound).status();
+    });
 }
 
 fn notify_pomodoro(app: &AppHandle, kind: &str, message: &str) {
@@ -99,6 +101,9 @@ fn read_pomodoro(state: &Value) -> Option<PomodoroPhase> {
     })
 }
 
+static TRACKING: AtomicBool = AtomicBool::new(false);
+pub fn tracking_state() -> bool { TRACKING.load(Ordering::Acquire) }
+
 pub struct Refresh(mpsc::SyncSender<()>);
 pub fn refresh(app: &AppHandle) {
     if let Some(signal) = app.try_state::<Refresh>() {
@@ -133,6 +138,14 @@ fn active_break_end(state: &Value, now: i64) -> Option<i64> {
         return None;
     }
     let cap = if continuous { i64::MAX } else { session_end };
+    if let Some(targets) = state["resolvedTargets"].as_array() {
+        return targets.iter()
+            .filter(|t| t["reason"] == "break")
+            .filter_map(|t| t["breakUntil"].as_i64())
+            .filter(|&end| end > now)
+            .map(|end| end.min(cap))
+            .min();
+    }
     let whole = state["rules"]["breakUntil"]
         .as_i64()
         .filter(|&t| t > now)
@@ -226,7 +239,13 @@ fn labels(state: &Value) -> (String, &'static str) {
         };
         scheduled.max(state["rules"]["focusUntil"].as_i64().unwrap_or(0))
     });
-    let pause = state["rules"]["breakUntil"].as_i64().unwrap_or(0);
+    let quick = if state["resolvedTargets"].as_array().is_some_and(|targets| {
+        !targets.iter().any(|t| t["reason"] == "reducer")
+    }) {
+        "Manage protection"
+    } else {
+        "Take a break"
+    };
     if state["rules"]["sites"]
         .as_array()
         .is_some_and(|s| s.is_empty())
@@ -253,7 +272,7 @@ fn labels(state: &Value) -> (String, &'static str) {
                 pomo.sessions,
                 clock(pomo.phase_end)
             ),
-            "Take a break",
+            quick,
         );
     }
     if let Some(break_end) = active_break_end(state, now) {
@@ -267,28 +286,11 @@ fn labels(state: &Value) -> (String, &'static str) {
             "Review break",
         );
     }
-    if pause > now && end > now {
-        return (
-            format!("Break until {}", clock(pause.min(end))),
-            "Review break",
-        );
-    }
     if state["continuous"] == true {
-        if let Some(break_end) = active_break_end(state, now) {
-            let left = (break_end - now).max(0);
-            return (
-                format!(
-                    "Break · {} left (until {})",
-                    format_countdown(left),
-                    clock(break_end)
-                ),
-                "Review break",
-            );
-        }
-        return ("Protected continuously".into(), "Manage protection");
+        return ("Protected continuously".into(), quick);
     }
     if end > now {
-        return (format!("Session until {}", clock(end)), "Take a break");
+        return (format!("Session until {}", clock(end)), quick);
     }
     if state["skipped"] == true {
         return ("Working hours ended early".into(), "Review working hours");
@@ -316,29 +318,37 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
         .menu(&menu)
         .build(app)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    // Workspace retains the two observers for the lifetime of the app.
+    // Workspace retains these observers for the lifetime of the app.
     // The callbacks only enqueue a coalesced refresh; no socket I/O on the UI thread.
     use objc2_app_kit::{
-        NSWorkspace, NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+        NSWorkspace, NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+        NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
     };
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let switches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let activations = switches.clone();
     let signal = tx.clone();
-    let callback = block2::RcBlock::new(
-        move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
-            let _ = signal.try_send(());
-        },
-    );
+    let activated = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        if let Ok(mut times) = activations.lock() {
+            if times.len() < 2 { times.push(std::time::Instant::now()); }
+        }
+        let _ = signal.try_send(());
+        crate::website_overlay::browser_changed();
+    });
+    let launched = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        crate::browser::applications_changed();
+        crate::website_overlay::browser_changed();
+    });
     unsafe {
+        let _ = center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceDidActivateApplicationNotification), None, None, &activated,
+        );
         for name in [
-            NSWorkspaceDidActivateApplicationNotification,
-            NSWorkspaceDidWakeNotification,
+            NSWorkspaceDidLaunchApplicationNotification,
+            NSWorkspaceDidUnhideApplicationNotification,
+            NSWorkspaceDidTerminateApplicationNotification,
         ] {
-            let _ = center.addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
-                None,
-                &callback,
-            );
+            let _ = center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &launched);
         }
     }
     app.manage(Refresh(tx));
@@ -352,21 +362,48 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
         let mut last_tray_title: Option<String> = None;
         let mut warned_break_end: Option<i64> = None;
         let mut usage_scan = crate::browser::BrowserScan::default();
+        let mut state = Value::Null;
+        let mut sent_ineligible = false;
         loop {
-            let state = {
+            let changed = {
                 let store = handle.state::<crate::Store>();
                 let _guard = store.0.lock().unwrap();
-                let state = UnixStream::connect(socket_path())
+                // Older helpers never provide a revision. Continue using their
+                // full status until the user can update the installed service.
+                let revision = state["monitorRevision"].as_u64();
+                let request = match revision {
+                    Some(rev) => json!({"type":"monitorStatus", "revision":rev}),
+                    None => json!({"type":"status"}),
+                };
+                let reply = UnixStream::connect(socket_path())
                     .ok()
-                    .and_then(|s| query(s, &json!({"type":"status"})).ok());
-                if let Some(state) = &state {
-                    crate::record_strict(&handle, state);
+                    .and_then(|s| query(s, &request).ok());
+                match reply {
+                    Some(reply) if revision.is_some() && reply["unchanged"] == true => {
+                        state["now"] = reply["now"].clone();
+                        false
+                    }
+                    Some(reply) => {
+                        state = reply;
+                        crate::record_strict(&handle, &state);
+                        true
+                    }
+                    None => {
+                        state = Value::Null;
+                        true
+                    }
                 }
-                state.unwrap_or(Value::Null)
             };
-            let has_daily_limits = state["rules"]["dailyLimits"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|dl| dl["enabled"] == true));
+            let suspended = crate::foreground::background_suspended(&handle);
+            // Access allowances are charged on grant. Only foreground usage
+            // limits need a timer, and app limits never need browser tab scans.
+            let usage_limits = state["rules"]["dailyLimits"]
+                .as_array().into_iter().flatten()
+                .filter(|dl| dl["enabled"] == true && dl["mode"] != "accessAllowance");
+            let has_daily_limits = usage_limits.clone().next().is_some();
+            let meter_sites = usage_limits
+                .filter_map(|dl| dl["target"].as_str())
+                .any(|target| !target.starts_with("app:"));
             let track_usage = crate::sandbox().is_none()
                 && state["stats"]["collectStatistics"] == true
                 && state["stats"]["metrics"]["appUsage"] == true
@@ -376,12 +413,24 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
                     limits.iter().any(|limit| limit["enabled"] == true
                         && limit["target"].as_str().is_some_and(|key| key.starts_with("app:")))
                 }));
-            let usage_bundle = track_usage.then(crate::mac_apps::foreground_usage).flatten();
+            TRACKING.store(track_usage && !suspended, Ordering::Release);
+            // Coalesced switches aren't evidence of continuous foreground use.
+            let activation = switches.lock().ok().and_then(|mut times| {
+                let single = (times.len() == 1).then(|| times[0]);
+                times.clear();
+                single
+            });
+            let usage_bundle = (track_usage && !suspended)
+                .then(crate::mac_apps::foreground_usage).flatten();
             if has_daily_limits && crate::sandbox().is_none() {
-                let (targets, eligible) = crate::browser::frontmost_usage_targets(&mut usage_scan);
-                let access = crate::browser::authorized();
+                let access = meter_sites && !suspended && crate::browser::authorized();
+                let (targets, eligible) = if suspended {
+                    (Vec::new(), false)
+                } else {
+                    crate::browser::frontmost_usage_targets(&mut usage_scan, access)
+                };
                 if let Ok(stream) = UnixStream::connect(socket_path()) {
-                    let _ = query(
+                    let sample = query(
                         stream,
                         &json!({
                             "type": "dailyUsageSample",
@@ -390,18 +439,33 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
                             "browserAccess": access,
                         }),
                     );
+                    if sample.is_ok_and(|r| r["exhausted"].as_array().is_some_and(|v| !v.is_empty())) {
+                        refresh(&handle);
+                    }
                 }
             }
-            crate::mac_apps::protect(&handle, &state["blockedApps"]);
-            crate::website_overlay::update(&handle, &state);
-            if track_usage {
+            if !suspended {
+                crate::mac_apps::protect(&handle, &state["blockedApps"]);
+            }
+            if changed {
+                crate::website_overlay::update(&handle, &state);
+            }
+            if !track_usage {
+                sent_ineligible = false;
+            }
+            // A single sample closes the previous interval. While idle the
+            // sampler has nothing further to record until activity resumes.
+            if track_usage && (usage_bundle.is_some() || !sent_ineligible) {
+                sent_ineligible = false;
                 if let Ok(stream) = UnixStream::connect(socket_path()) {
-                    let _ = query(stream, &json!({
+                    let sample = query(stream, &json!({
                         "type": "appUsageSample",
                         "eligible": usage_bundle.is_some(),
                         "bundleId": usage_bundle,
+                        "activationAgeMs": activation.map(|at| at.elapsed().as_millis() as u64),
                         "privacyRevision": state["stats"]["privacyRevision"],
                     }));
+                    sent_ineligible = usage_bundle.is_none() && sample.is_ok();
                 }
             }
             let now = Local::now().timestamp();
@@ -472,11 +536,12 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
                 });
                 was_strict = strict;
             }
-            let seconds = if has_break || has_daily_limits {
+            let seconds = if !suspended && (has_break || has_daily_limits) {
                 1
             } else {
                 let base = [
                     state["transition"].as_i64(),
+                    state["nextRuleChange"].as_i64(),
                     state["sessionEnd"].as_i64(),
                     state["rules"]["focusUntil"].as_i64(),
                     state["rules"]["breakUntil"].as_i64(),
@@ -486,7 +551,12 @@ pub fn install(app: &mut App) -> tauri::Result<()> {
                 .flatten()
                 .filter(|t| *t > now)
                 .map(|t| (t - now) as u64)
-                .fold(if track_usage { 3 } else { 60 }, u64::min);
+                .fold(if track_usage && !suspended {
+                    3 // Keep the existing maximum uncertainty for input idle detection.
+                } else if state["ready"] == true && state["version"].as_u64().unwrap_or(0) >= 13
+                    && state["sessionEnd"].is_null() && state["continuous"] != true && !has_daily_limits {
+                    crate::power::Power::current().quiet_seconds()
+                } else { 60 }, u64::min);
                 state["rules"]["siteBreaks"]
                     .as_object()
                     .into_iter()

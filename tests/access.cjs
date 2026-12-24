@@ -63,8 +63,12 @@ async function waitForSocket() {
   let websiteRequest = null;
   let closedTab = false;
   let overlayAllowed = false;
+  let accessibilityResets = 0;
   let firstSetup = true;
   let helperNeedsUpdate = false;
+  let disconnected = false;
+  let optionalUpdate = false;
+  let measurements = 0;
   let cancelNextExport = false;
   let lastSavedExportPath = null;
   let fgTimer = null;
@@ -114,6 +118,13 @@ async function waitForSocket() {
 
   const uiUrl = "file://" + process.cwd() + "/web/index.html";
   await page.exposeFunction("bridge", async (cmd, args) => {
+    if (cmd === "performance_sample") {
+      const helper = await query({type:"performanceSample"});
+      if (!helper.memoryBytes || helper.cpuUs == null) throw Error("Missing helper counters");
+      measurements++;
+      return {app:{pid:1,cpuUs:measurements*10000,writes:0,wakeups:0,memoryBytes:10485760},
+              helper, lowPower:true, battery:true, browser:"Active", tracking:false};
+    }
     if (cmd === "focus_request") {
       if (helperNeedsUpdate && ["previewProfile", "profileSave", "dailyLimitSave"].includes(args.action.type)) {
         throw Error("An outdated helper received " + args.action.type);
@@ -133,10 +144,21 @@ async function waitForSocket() {
         res.version = 8;
         res.needsUpdate = true;
       }
+      if (res.rules && disconnected) {
+        res.installed = true;
+        res.ready = false;
+        res.problem = "The blocker is offline.";
+      }
+      if (res.rules && optionalUpdate) {
+        res.version = 10;
+        res.helperUpdateAvailable = true;
+        res.strictUntil = res.now + 3600;
+      }
       return res;
     }
     if (cmd === "configure_helper" && args.install) {
       helperNeedsUpdate = false;
+      disconnected = false;
       return null;
     }
     if (cmd === "installed_apps") {
@@ -167,6 +189,10 @@ async function waitForSocket() {
       return { saved: true, cancelled: false, format: exp.format, path: dest };
     }
     if (cmd === "theme_files") return {};
+    if (cmd === "reset_browser_access") {
+      accessibilityResets += 1;
+      return "/Applications/Nomore.app";
+    }
     if (cmd === "check_website_overlays")
       return {
         appPath: "/Applications/Nomore.app",
@@ -233,13 +259,44 @@ async function waitForSocket() {
     await page.reload();
     await overviewHelp.waitFor();
     await click("Settings");
+    await click("Performance");
+    if (measurements) throw Error("Performance measured without consent");
+    await click("Measure now");
+    await page.getByRole("table", {name:"Resource use"}).waitFor();
+    await page.getByText("10.0 MiB", {exact:true}).first().waitFor();
+    if (measurements !== 2) throw Error("Expected one pair of samples");
+    await click("Measure now");
+    await page.getByText("Measuring…", {exact:true}).waitFor();
     await click("About");
+    await page.waitForTimeout(5100);
+    if (measurements !== 3) throw Error("Measurement continued after leaving Performance");
+    console.log("Passed manual performance sampling, real helper counters and cancellation");
     await click("Open guide");
     await setupPermissions.click();
     await click("Open workspace only");
     await overviewHelp.waitFor();
     await groupGuide.waitFor({ state: "hidden" });
     console.log("Passed automatic first-setup tour, Skip tour, and reopening setup without starting another tour");
+
+    disconnected = true;
+    await page.reload();
+    await page.getByRole("button", { name: "Reconnect blocker", exact: true }).waitFor();
+    await click("Settings");
+    await click("Blocker");
+    await click("Reconnect blocker");
+    await page.getByText("Blocker connected", { exact: true }).waitFor();
+
+    optionalUpdate = true;
+    await page.reload();
+    await click("Settings");
+    await click("Blocker");
+    const update = page.getByRole("button", { name: "Update blocker", exact: true });
+    await update.waitFor();
+    if (await update.isEnabled()) throw Error("Strict session allowed a blocker update");
+    await click("Open Blockers");
+    await page.getByRole("button", { name: "Create profile", exact: true }).waitFor();
+    optionalUpdate = false;
+    console.log("Passed disconnected blocker recovery and v10 controls during Strict mode");
 
     helperNeedsUpdate = true;
     await page.reload();
@@ -485,11 +542,19 @@ async function waitForSocket() {
     await click("Blocker");
     await click("Check website blocking");
     await page.getByText("/Applications/Nomore.app", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Reset & request access" }).waitFor();
+    await click("Reset Accessibility");
+    const resetHint = page.getByText(
+      "In Accessibility settings, click +, select this copy of Nomore, and turn on access.",
+      { exact: true },
+    );
+    await resetHint.waitFor();
+    await page.getByText("/Applications/Nomore.app", { exact: true }).waitFor();
+    if (accessibilityResets !== 1) throw Error("Accessibility reset should run once");
     overlayAllowed = true;
     // Live polling must clear the stale `false` check result automatically without
     // requiring a manual second click on "Check website blocking".
     await page.getByText("Accessibility is allowed for this copy.", { exact: true }).waitFor({ timeout: 5000 });
+    await resetHint.waitFor({ state: "hidden" });
     await click("Check website blocking");
     await page
       .getByText("Nomore found a matching tab and a visible website overlay.", { exact: true })

@@ -1,9 +1,11 @@
 mod browser;
+mod browser_input;
 mod foreground;
 mod identity_icons;
 mod logger;
 mod mac_apps;
 mod menubar;
+mod power;
 mod puzzles;
 mod recovery;
 mod website_overlay;
@@ -175,12 +177,12 @@ async fn focus_request(app: tauri::AppHandle, action: Value) -> Result<Value, St
             if needs_current_helper {
                 let status = query(stream, &json!({"type":"status"}))?;
                 let helper_version = status["version"].as_u64().unwrap_or(0);
-                if helper_version < PROTOCOL_VERSION {
+                if helper_version < MIN_CONTROL_VERSION {
                     logger::log(
                         "WARN",
                         "ipc",
                         &format!(
-                            "outdated helper (version={helper_version}, expected>={PROTOCOL_VERSION}) blocked action={}",
+                            "outdated helper (version={helper_version}, expected>={MIN_CONTROL_VERSION}) blocked action={}",
                             action["type"].as_str().unwrap_or("unknown")
                         ),
                     );
@@ -253,8 +255,10 @@ async fn focus_request(app: tauri::AppHandle, action: Value) -> Result<Value, St
                 compatible["blocked"] = state["blocked"].clone();
                 state = compatible;
             }
-            if version < PROTOCOL_VERSION {
+            if version < MIN_CONTROL_VERSION {
                 state["needsUpdate"] = json!(true);
+            } else if version < PROTOCOL_VERSION {
+                state["helperUpdateAvailable"] = json!(true);
             }
             if action["type"] != "status" {
                 menubar::refresh(&app);
@@ -264,7 +268,12 @@ async fn focus_request(app: tauri::AppHandle, action: Value) -> Result<Value, St
         if enable_strict && sandbox().is_none() {
             return Err("Connect the blocker before enabling strict mode.".into());
         }
-        let installed = sandbox().is_none() && Path::new(SERVICE).join("fokus-helper").exists();
+        // A partial removal can leave active hosts entries and the original
+        // rules behind. Offer reconnection instead of starting onboarding or
+        // editing a local draft that the restored helper would discard.
+        let service = Path::new(SERVICE);
+        let installed = sandbox().is_none()
+            && (service.join("fokus-helper").exists() || service.join("rules.json").exists());
         let mut rules = pending(&app)?;
         if action["type"] == "previewProfile" {
             let profile: policy::BlockerProfile = serde_json::from_value(action["profile"].clone())
@@ -331,7 +340,7 @@ async fn focus_request(app: tauri::AppHandle, action: Value) -> Result<Value, St
             &rules,
             false,
             installed.then(|| {
-                "The local helper is unavailable. Reconnect it to restore scheduled blocking."
+                "The blocker is offline. Website blocks may still be in place. Reconnect to apply your saved rules."
                     .into()
             }),
             pending_view.as_ref(),
@@ -412,8 +421,10 @@ async fn configure_helper(app: tauri::AppHandle, install: bool) -> Result<(), St
         let resources = bin.join("../Resources");
         let file = data(&app)?.join("pending.json");
         if install {
+            let existing_rules = Path::new(SERVICE).join("rules.json").exists();
+            let existing_stats = existing_rules && Path::new(SERVICE).join("stats.json").exists();
             let mut rules = pending(&app)?;
-            if !Path::new(SERVICE).join("rules.json").exists() {
+            if !existing_rules {
                 rules.strict_mode = false;
             }
             write_atomic(&file, &serde_json::to_vec(&rules).unwrap()).map_err(|e| e.to_string())?;
@@ -431,7 +442,7 @@ async fn configure_helper(app: tauri::AppHandle, install: bool) -> Result<(), St
                         .is_ok_and(|v| v["version"].as_u64().unwrap_or(0) >= PROTOCOL_VERSION)
                     {
                         let pending_stats_path = data(&app)?.join("pending-stats.json");
-                        if pending_stats_path.exists() {
+                        if !existing_stats && pending_stats_path.exists() {
                             let pending_stats = stats::StatsStore::load(&pending_stats_path);
                             if let Ok(sync_stream) = UnixStream::connect(socket_path()) {
                                 if query(
@@ -808,6 +819,7 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            power::performance_sample,
             mac_apps::installed_apps,
             mac_apps::take_blocked_app,
             mac_apps::quit_blocked_app,

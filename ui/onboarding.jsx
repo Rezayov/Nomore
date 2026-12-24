@@ -296,7 +296,8 @@ export function Onboarding({
               ) : (
                 <>
                   Optional macOS Accessibility permission lets Nomore cover
-                  cached blocked tabs without closing them.{" "}
+                  cached blocked tabs without closing them. Add this copy of
+                  Nomore in System Settings to enable it.{" "}
                   <button
                     type="button"
                     className="inline-link"

@@ -1,13 +1,13 @@
 {
   "name": "nomore-mac",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "scripts": {
     "icons": "node scripts/art.cjs",
     "build:ui": "node scripts/build-ui.mjs",
     "build": "bash scripts/package.sh",
-    "test": "cargo test --locked --workspace && node --test tests/chess.mjs tests/puzzles.mjs",
-    "test:packaged": "python3 tests/helper.py && node tests/access.cjs"
+    "test": "cargo test --locked --workspace && node --test tests/chess.mjs tests/puzzles.mjs tests/active-sessions.mjs tests/performance.mjs",
+    "test:packaged": "python3 tests/helper.py && node tests/access.cjs && node tests/overlap.cjs"
   },
   "dependencies": {
     "@lichess-org/chessground": "10.0.2",

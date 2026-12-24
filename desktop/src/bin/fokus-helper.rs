@@ -1,7 +1,8 @@
-use chrono::Local;
+use chrono::{DateTime, Local};
 use fokus::*;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{Read, Write},
     os::fd::AsRawFd,
@@ -13,6 +14,35 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+
+// Calendar rules change on minute boundaries. Timed exceptions, group choices
+// and Pomodoro phases can end between minutes, so expire at the first of either.
+fn next_boundary(rules: &Rules, now: i64) -> i64 {
+    rules.site_breaks.values().copied()
+        .chain([rules.focus_until, rules.break_until, rules.skipped_until])
+        .chain(rules.groups.iter().map(|g| g.choice_until))
+        .chain(rules.focus_times.iter().map(|ft| ft.skipped_until))
+        .chain(rules.pomodoro.as_ref().map(|p| p.started_at))
+        .chain(rules.active_pomodoro(now).map(|p| p.phase_end))
+        .filter(|&t| t > now)
+        .fold((now.div_euclid(60) + 1) * 60, i64::min)
+}
+
+struct Enforcement {
+    at: DateTime<Local>,
+    until: i64,
+    rules: Rules,
+    exhausted: BTreeSet<String>,
+    resolution: timeline::ResolutionSnapshot,
+}
+
+impl Enforcement {
+    fn valid(&self, rules: &Rules, exhausted: &BTreeSet<String>, now: DateTime<Local>) -> bool {
+        now >= self.at && now.timestamp() < self.until
+            && now.offset() == self.at.offset()
+            && self.rules == *rules && self.exhausted == *exhausted
+    }
+}
 
 fn sync_hosts(path: &Path, sites: &[String], system: bool) -> Result<(), String> {
     let old = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -142,13 +172,18 @@ fn run() -> Result<(), String> {
     let mut problem = None;
     let mut gate = gate::Gate::default();
     gate.pending_edits = pending_edits::PendingStore::load(&pending_edits_file);
-    let mut usage_protected = false;
+    let mut enforcement: Option<Enforcement> = None;
+    let mut monitor_revision = fastrand::u64(..);
+    let mut balances_dirty = false;
     let mut usage_dirty = false;
     let mut usage_saved = boot;
     let mut pending_export: Option<(u64, String, stats::PreparedExport)> = None;
     loop {
         let mut request = None;
         let mut prompt = None;
+        let mut strict_status = false;
+        let mut monitor_revision_requested = None;
+        let mut usage_sample = None;
         if let Ok((mut stream, _)) = listener.accept() {
             let response = (|| -> Result<(), String> {
                 clear_nonblocking(&stream)?;
@@ -161,13 +196,23 @@ fn run() -> Result<(), String> {
                 let data = read_request(&mut stream)?;
                 let req: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                 if req == json!({"type":"strictStatus"}) {
-                    let now_dt = Local::now();
-                    prompt = Some(json!({
-                        "strictUntil": rules.strict_until(now_dt),
-                        "strictActive": rules.strict_active(now_dt),
-                        "strictContinuous": rules.strict_continuous(now_dt),
-                    }));
+                    strict_status = true;
                     return Ok(());
+                }
+                if req["type"] == "performanceSample" {
+                    prompt = Some(json!(performance::process_sample()));
+                    return Ok(());
+                }
+                if req["type"] == "monitorStatus" {
+                    monitor_revision_requested = req["revision"].as_u64();
+                    return Ok(());
+                }
+                // The menu uses policy and preference data, never usage totals.
+                // Any edit or challenge can change fields displayed in an overlay.
+                if !matches!(req["type"].as_str(), Some(
+                    "status" | "appUsageSample" | "dailyUsageSample" | "appUsageSummary"
+                )) {
+                    monitor_revision = fastrand::u64(..);
                 }
                 if req["type"] == "previewLock" {
                     let sequence: Vec<Step> = serde_json::from_value(req["sequence"].clone())
@@ -210,14 +255,8 @@ fn run() -> Result<(), String> {
                         let target = req["bundleId"].as_str().filter(|bundle| {
                             configured.any(|configured| configured.eq_ignore_ascii_case(bundle))
                         }).and_then(|bundle| validate_target_key(&format!("app:{bundle}")).ok());
-                        usage_dirty |= stats.usage_sampler.record(
-                            &mut stats.app_usage,
-                            Local::now(),
-                            boot.elapsed().as_millis() as u64,
-                            eligible,
-                            usage_protected,
-                            target.map(|target| target.to_ascii_lowercase()),
-                        );
+                        let age = req["activationAgeMs"].as_u64().filter(|ms| *ms <= 1000);
+                        usage_sample = Some((eligible, target.map(|target| target.to_ascii_lowercase()), age));
                     }
                     prompt = Some(json!({ "ok": true }));
                     return Ok(());
@@ -236,6 +275,8 @@ fn run() -> Result<(), String> {
                     let browser_access = req["browserAccess"].as_bool().unwrap_or(true);
                     let mono_ms = boot.elapsed().as_millis() as u64;
                     let now_dt = Local::now();
+                    let previous = daily_balances.balances.clone();
+                    let rolled = daily_balances.rollover(&mut rules, now_dt);
                     let exhausted = daily_balances.record_sample(
                         &targets,
                         eligible,
@@ -243,10 +284,8 @@ fn run() -> Result<(), String> {
                         &mut rules,
                         now_dt,
                     );
-                    if let Err(err) = daily_balances.save(&daily_balances_file) {
-                        eprintln!("Could not save daily balances: {err}");
-                    }
-                    if !exhausted.is_empty() {
+                    balances_dirty |= previous != daily_balances.balances;
+                    if rolled || !exhausted.is_empty() {
                         let _ = write_atomic(&state_file, &serde_json::to_vec(&rules).unwrap());
                     }
                     prompt = Some(json!({
@@ -459,27 +498,53 @@ fn run() -> Result<(), String> {
         let loop_now = Local::now();
         if daily_balances.rollover(&mut rules, loop_now) {
             let _ = write_atomic(&state_file, &serde_json::to_vec(&rules).unwrap());
-            let _ = daily_balances.save(&daily_balances_file);
+            balances_dirty = true;
         }
-        let exhausted_set = daily_balances.exhausted_targets(&rules, loop_now);
-        let remaining_map = daily_balances.remaining_secs_map(&rules, loop_now);
-        let resolution = (rules.schema_version >= SCHEMA_VERSION
-            || !rules.focus_times.is_empty() || !exhausted_set.is_empty())
-            .then(|| timeline::resolve(&rules, loop_now, &exhausted_set, &remaining_map));
-        usage_protected = stats.can_record(stats::Metric::AppUsage)
-            && resolution.as_ref().is_some_and(|res| {
-                res.targets.iter().any(|target| {
-                    target.target.starts_with("app:") && !target.unrestricted
-                })
+        if balances_dirty {
+            match daily_balances.save(&daily_balances_file) {
+                Ok(()) => balances_dirty = false,
+                Err(err) => eprintln!("Could not save daily balances: {err}"),
+            }
+        }
+        let exhausted = daily_balances.exhausted_targets(&rules, loop_now);
+        if !enforcement.as_ref().is_some_and(|e| e.valid(&rules, &exhausted, loop_now)) {
+            let remaining = daily_balances.remaining_secs_map(&rules, loop_now);
+            let resolution = timeline::resolve(&rules, loop_now, &exhausted, &remaining);
+            enforcement = Some(Enforcement {
+                at: loop_now,
+                until: next_boundary(&rules, loop_now.timestamp()),
+                rules: rules.clone(),
+                exhausted,
+                resolution,
             });
-        let sites = resolution.map_or_else(|| rules.blocked(loop_now), |res| res.blocked_sites);
+            monitor_revision = fastrand::u64(..);
+        }
+        let current = enforcement.as_mut().unwrap();
+        let resolution = &mut current.resolution;
+        if let Some((eligible, target, age)) = usage_sample {
+            let protected = resolution.targets.iter().any(|t| {
+                t.target.starts_with("app:") && !t.unrestricted
+            });
+            let tick = boot.elapsed().as_millis() as u64;
+            let age = age.filter(|ms| *ms <= tick && eligible);
+            let delay = age.unwrap_or(0);
+            usage_dirty |= stats.usage_sampler.record_event(
+                &mut stats.app_usage, loop_now - chrono::Duration::milliseconds(delay as i64),
+                tick - delay, eligible, protected, target, age.is_some(),
+            );
+        }
+        let sites = &resolution.blocked_sites;
         let pruned = last.elapsed() >= Duration::from_secs(60) && stats.prune(&loop_now);
-        if applied.as_ref() != Some(&sites)
+        if applied.as_ref() != Some(sites)
             || last.elapsed() >= Duration::from_secs(60)
             || problem.is_some()
         {
-            problem = sync_hosts(&hosts, &sites, !sandbox).err();
-            applied = Some(sites);
+            let next_problem = sync_hosts(&hosts, sites, !sandbox).err();
+            if problem != next_problem {
+                monitor_revision = fastrand::u64(..);
+            }
+            problem = next_problem;
+            applied = Some(sites.clone());
             last = Instant::now();
         }
         if pruned || (usage_dirty && usage_saved.elapsed() >= Duration::from_secs(30)) {
@@ -490,18 +555,30 @@ fn run() -> Result<(), String> {
             }
         }
         if let Some(mut stream) = request {
-            let now_dt = Local::now();
+            let now_dt = loop_now;
             let now_ts = now_dt.timestamp();
-            let view = stats.view(rules.active_session_id(now_dt).as_deref(), &now_dt);
+            if strict_status {
+                prompt = Some(json!({
+                    "strictUntil": resolution.strict_until,
+                    "strictActive": resolution.strict_active,
+                    "strictContinuous": resolution.strict_continuous,
+                }));
+            } else if monitor_revision_requested == Some(monitor_revision) {
+                prompt = Some(json!({ "unchanged": true, "now": now_ts }));
+            }
             let payload = prompt.unwrap_or_else(|| {
-                let mut snap = snapshot_with_state(
-                    &rules,
-                    true,
-                    problem.clone(),
-                    Some(&view),
-                    &exhausted_set,
-                    &remaining_map,
+                // Before exhaustion, only the UI countdown changes each second.
+                if !rules.daily_limits.is_empty() {
+                    let remaining = daily_balances.remaining_secs_map(&rules, now_dt);
+                    for t in &mut resolution.targets {
+                        t.daily_limit_remaining_secs = remaining.get(&t.target).copied();
+                    }
+                }
+                let view = stats.view(rules.active_session_id(now_dt).as_deref(), &now_dt);
+                let mut snap = snapshot_from_resolution(
+                    &rules, now_dt, resolution, true, problem.clone(), Some(&view),
                 );
+                snap["monitorRevision"] = json!(monitor_revision);
                 snap["dailyLimitsView"] = json!(daily_balances.view(&rules, now_dt, true));
                 snap["pendingEdits"] = json!(gate.pending_edits.view(&rules, now_ts));
                 let ready_notes = gate.pending_edits.take_ready_notifications(&rules, now_ts);
@@ -517,23 +594,12 @@ fn run() -> Result<(), String> {
         }
         // Sleep on the control socket until an edit, a minute boundary, or a timer expiry.
         let now = Local::now().timestamp_millis();
-        let next_minute = (now.div_euclid(60_000) + 1) * 60_000;
-        let deadline = rules
-            .site_breaks
-            .values()
-            .copied()
-            .chain([rules.focus_until, rules.break_until, rules.skipped_until])
-            .chain(rules.focus_times.iter().map(|ft| ft.skipped_until))
-            .chain(rules.active_pomodoro(now / 1000).map(|p| p.phase_end))
-            .chain(timeline::next_schedule_transition(&rules, Local::now()))
-            .map(|t| t.saturating_mul(1000))
-            .filter(|t| *t > now)
-            .fold(next_minute, i64::min);
-        let timeout = if problem.is_some() {
-            2000
-        } else {
-            (deadline - now).max(1) as i32
-        };
+        // A late request must not make us sleep past the expiry used to
+        // produce its reply. Also bound the wait in case of a clock rollback.
+        let deadline = current.until.saturating_mul(1000);
+        let timeout = deadline.saturating_sub(now).clamp(
+            1, if problem.is_some() { 2_000 } else { 60_000 }
+        ) as i32;
         let mut pollfd = libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
@@ -551,5 +617,50 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn cache_expires_on_calendar_changes_edits_and_limits() {
+        let at = Local.with_ymd_and_hms(2026, 11, 9, 23, 59, 55).unwrap();
+        let mut rules = Rules::new_install();
+        let exhausted = BTreeSet::new();
+        let cache = Enforcement {
+            at,
+            until: next_boundary(&rules, at.timestamp()),
+            rules: rules.clone(),
+            exhausted: exhausted.clone(),
+            resolution: timeline::resolve(&rules, at, &exhausted, &Default::default()),
+        };
+        assert!(cache.valid(&rules, &exhausted, at + Duration::seconds(4)));
+        assert!(!cache.valid(&rules, &exhausted, at + Duration::seconds(5)));
+        assert!(!cache.valid(&rules, &exhausted, at - Duration::seconds(1)));
+        assert!(!cache.valid(&rules, &BTreeSet::from(["a.test".into()]), at));
+        rules.strict_mode = !rules.strict_mode;
+        assert!(!cache.valid(&rules, &exhausted, at));
+    }
+
+    #[test]
+    fn earlier_deadlines_take_precedence_over_calendar_ticks() {
+        let mut rules = Rules::new_install();
+        let now = 1_800_000_001;
+        rules.focus_until = now + 45;
+        rules.groups[0].choice_until = now + 30;
+        rules.break_until = now + 20;
+        rules.site_breaks.insert("a.test".into(), now + 10);
+        assert_eq!(next_boundary(&rules, now), now + 10);
+        assert_eq!(next_boundary(&rules, now + 10), now + 20);
+        assert_eq!(next_boundary(&rules, now + 20), now + 30);
+        assert_eq!(next_boundary(&rules, now + 30), now + 45);
+        rules.pomodoro = Some(Pomodoro {
+            started_at: now - 55, focus_minutes: 1, break_minutes: 1,
+            sessions: 2, block_during_rest: false,
+        });
+        assert_eq!(next_boundary(&rules, now), now + 5);
     }
 }

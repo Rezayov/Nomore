@@ -134,6 +134,14 @@ pub struct ForegroundMonitor {
     app: AppHandle,
 }
 
+/// Reuse workspace events instead of asking the window server on each timer.
+pub(crate) fn background_suspended(app: &AppHandle) -> bool {
+    app.try_state::<ForegroundMonitor>().is_some_and(|monitor| {
+        monitor.events.screen_asleep.load(Ordering::Acquire)
+            || monitor.events.session_resigned.load(Ordering::Acquire)
+    })
+}
+
 impl ForegroundMonitor {
     pub fn set_challenge(&self, challenge_id: Option<String>, float_when_eligible: bool) {
         if let Ok(mut guard) = self.events.active_challenge_id.lock() {
@@ -376,6 +384,10 @@ fn register_workspace_observers(
                     }
                 }
                 _ => {}
+            }
+            if matches!(mode, Some("sleep" | "wake" | "resign" | "become")) {
+                crate::menubar::refresh(&app_handle);
+                crate::website_overlay::wake(&app_handle);
             }
             let _ = sender.send(CommandMsg::Wake);
         });

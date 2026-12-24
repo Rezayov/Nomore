@@ -64,8 +64,27 @@ impl UsageSampler {
         protected: bool,
         target: Option<String>,
     ) -> bool {
+        self.record_event(days, at, tick, eligible, protected, target, false)
+    }
+
+    /// A single app activation marks the end of the prior foreground interval.
+    /// A polling observation alone cannot tell when a switch happened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event<T: TimeZone>(
+        &mut self,
+        days: &mut BTreeMap<String, UsageDay>,
+        at: DateTime<T>,
+        tick: u64,
+        eligible: bool,
+        protected: bool,
+        target: Option<String>,
+        activation: bool,
+    ) -> bool {
         if !eligible {
             self.0 = None;
+            return false;
+        }
+        if self.0.as_ref().is_some_and(|last| tick < last.tick || (tick == last.tick && target == last.target && protected == last.protected)) {
             return false;
         }
         let wall_ms = at.timestamp_millis();
@@ -87,7 +106,11 @@ impl UsageSampler {
             let start = at.clone() - Duration::milliseconds(elapsed as i64);
             let last_date = local_date_key(&start);
             let date = local_date_key(&at);
-            let continuous_target = target.as_deref().filter(|_| same_target);
+            let continuous_target = if activation {
+                self.0.as_ref().and_then(|last| last.target.as_deref())
+            } else {
+                target.as_deref().filter(|_| same_target)
+            };
             if last_date == date {
                 days.entry(date)
                     .or_default()
@@ -263,5 +286,31 @@ mod tests {
         let view = view(&history, start.date_naive() + Duration::days(1), 7);
         assert_eq!(view.apps[0].tally.visits, 1);
         assert_eq!(view.apps[0].tally.foreground_ms, 6_000);
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn exact_switch_charges_the_departing_app_and_skips_ambiguous_time() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 14, 23, 59, 59).unwrap();
+        let mut sampler = UsageSampler::default();
+        let mut history = BTreeMap::new();
+        for (ms, app, event, protected) in [
+            (0, "a", false, false), (1500, "b", true, false), (1500, "b", true, false),
+            (2000, "c", false, false), (3000, "b", true, true), (18000, "a", true, true),
+        ] {
+            sampler.record_event(&mut history, at + Duration::milliseconds(ms), ms as u64,
+                true, protected, Some(app.to_owned()), event);
+        }
+        assert_eq!(history["2026-12-14"].apps["a"].foreground_ms, 1000);
+        let day = &history["2026-12-15"];
+        assert_eq!(day.apps["a"].foreground_ms, 500);
+        assert_eq!(day.apps["b"].foreground_ms, 0);
+        assert_eq!(day.apps["b"].visits, 2);
+        assert_eq!(day.comparison[1].observed_ms, 0);
     }
 }

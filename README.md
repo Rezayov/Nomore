@@ -30,6 +30,18 @@
 
 > **Inspiration:** The whole idea behind Nomore came from [Curbox](https://github.com/curbox-app/curbox-android). We loved how they framed the problem as **controlling your actions and usage** rather than just bluntly blocking them — adding deliberate friction and intentionality is far more effective than a hard wall alone. Nomore is an independent macOS fork of [Fokus](https://github.com/AtotheY/fokus) inspired by that philosophy. See the [implementation and validation plan](PLAN.md) and [notices](NOTICE.md).
 
+## What's new in 0.7.0
+
+- **Lower background CPU use.** The blocker shares schedule calculations and sends compact status replies. Timed exceptions, calendar boundaries, edits and exhausted budgets invalidate the cached decisions. Hidden windows stop refreshing charts and countdowns.
+- **Browser monitoring.** App launches, activations and supported Accessibility events trigger a check. A 300 ms fallback remains while a browser is running and website protection is active. Checks pause during display sleep. Battery power and Low Power Mode slow optional discovery when no browser is running.
+- **Foreground statistics.** A single app switch supplies a timestamp for the previous app. Ambiguous changes, gaps and changes in protection keep the conservative accounting rules. Three-second foreground checks remain for idle detection, and active usage limits retain one-second checks. Optional usage writes are batched separately from durable daily balances.
+- **Settings → Performance.** Choose **Measure now** for a five-second sample of the main process and connected blocker. The page shows CPU, memory footprint, idle wakeups and bytes written. Measurements stay in the window. Web content processes, the recovery agent and overall battery drain are outside this sample.
+- **Strict recovery.** The recovery agent listens for the app process to exit and checks whether protection still requires a relaunch. The helper keeps enforcing website rules independently.
+
+When upgrading from an earlier version, wait until Strict protection ends, quit Nomore, install the new app, then open **Settings → Blocker → Update blocker**. This replaces the background helper while keeping saved rules. Installing the app alone leaves the previous helper running.
+
+If the blocker is offline, existing website blocks may stay in place. Choose **Reconnect blocker** in **Overview** or **Settings → Blocker** and approve the macOS prompt. This reinstalls the helper and reapplies the saved rules, including any active Strict schedule.
+
 ## What's new in 0.6.0
 
 - **Statistics** shows your most-visited apps, an hourly time map, and 7- and 28-day usage. Compare minutes per active hour with and without app protection. Start a timed **Complete ban** for a configured app from the same screen.
@@ -46,7 +58,7 @@ Download the latest packaged builds from the [**GitHub Releases**](https://githu
 | [**Nomore-arm64.zip**](https://github.com/Rezayov/Nomore/releases/latest) | App Bundle Archive | Drag-and-drop into `/Applications` |
 
 > [!NOTE]
-> Preview releases are ad-hoc signed and not notarized by Apple. The installer places `Nomore.app` in `/Applications` without activating any blocking automatically.
+> The v0.7.0 app uses an ad-hoc signature. The installer is unsigned and the release has no Apple notarization. The installer places `Nomore.app` in `/Applications` without activating any blocking automatically.
 
 ## Installation
 
@@ -78,9 +90,11 @@ open dist/Nomore.app
 
 The build produces `dist/Nomore.app`, `dist/Nomore-arm64.zip`, and `dist/Nomore.pkg`.
 
+Run `python3 tests/energy.py --paced` to replay menu and recovery requests at fixed intervals with 132 synthetic targets and temporary hosts files. Add `--baseline /path/to/older/Nomore.app/Contents/MacOS/fokus-helper` to compare CPU time, reply sizes and enforcement results. Omit `--paced` for a quick test. This benchmark measures helper work. Actual battery life also depends on browser activity and the rest of the system.
+
 ### Verify release downloads
 
-The GitHub release workflow checks npm and Cargo dependencies and scans for secrets before building. It tests the Apple Silicon package and publishes SHA-256 checksums alongside the ZIP and installer. To check a download, save `SHA256SUMS.txt` in the same folder and run:
+The GitHub release workflow audits the npm and Cargo lockfiles and scans for secrets before building. It tests the Apple Silicon package and publishes SHA-256 checksums alongside the ZIP and installer. To check a download, save `SHA256SUMS.txt` in the same folder and run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -103,15 +117,21 @@ The checksum file lists both packages. A download matches when its line says `OK
 
 1. On first run, Nomore walks you through picking 2–3 distractions (fresh installs start with an empty site list so only the selected sites are blocked), previewing the timed unlock flow (without creating statistics or grants), choosing local statistics preferences (off by default), reviewing permissions, and starting a 25-minute manual session. Existing installs keep their saved rules, sequences, and schedules unchanged.
 2. Open **Blockers** to customize a Reducer profile and preview step minimums, deadlines, and the mandatory final wait. New installs start with one medium 4×4 Sudoku (12s minimum + 15s mandatory foreground wait). Approve the macOS administrator prompt once to install the local helper (which updates `/private/etc/hosts` system-wide).
-3. For website overlays and **Close tab**, choose **Settings → Blocker → Open Accessibility**, then add and allow Nomore in **System Settings → Privacy & Security → Accessibility**. Use **Check website blocking** to verify the running copy, active rules, and visible overlays.
-4. Start a manual session or **Pomodoro** and choose a blocker profile and groups. For recurring protection, open **Focus times** and assign a profile to each group. Distractions stay blocked during Pomodoro rests by default, with a choice before each run.
+3. For website overlays and **Close tab**, choose **Settings → Blocker → Open Accessibility**. In **System Settings → Privacy & Security → Accessibility**, click **+**, choose the Nomore app you’re running, and turn on access. If an older copy is listed after an update, use **Reset Accessibility** and re-add Nomore using the app path shown. Use **Check website blocking** to verify the running copy, active rules, and visible overlays.
+4. From **Overview**, choose **Start session** or **Start Pomodoro**, even while a daily schedule is running. Pick a blocker profile and check the groups for this run. Groups covered by an active schedule are preselected alongside your defaults. To set recurring protection, open **Focus times** and assign a profile to each group.
 5. Close the window to continue in the menu bar. During an active timed break, the menu bar shows a live countdown, **Block now**, and a quiet 30-second warning before automatically re-covering tabs or hiding apps without discarding drafts.
+
+### Combining a daily reducer with an exam block
+
+Keep the daily reducer on. In **Overview**, start a timed session with **No scrolling** (or any **Complete ban** profile) and select the social media group. For the duration of the ban, its sites and apps offer no timed access. When the ban ends, the daily reducer applies again. Expand a group to see which profile controls each item.
+
+For a Pomodoro, leave **Keep distractions blocked during rests** on to cover the entire exam. Turning it off pauses only that Pomodoro’s protection during rests. Schedules and daily limits continue.
 
 ### Strict mode
 
 On macOS 13 or later, open the packaged app and go to **Settings → Blocker → Strict mode**. If **Update blocker** is available, install the update first. If prompted, allow Nomore in **System Settings → Login Items** and try enabling Strict mode again.
 
-During a manual or scheduled strict session, Nomore refuses Quit from its menus and locks early ending, weaker rules and blocker removal in the app until the session ends. Puzzle-based timed access and closing the window still work. With its background item allowed, macOS runs a Nomore recovery agent that reopens the menu bar app after a force quit, crash or process kill, including a kill issued with `sudo`. The agent checks at five-second intervals during an active session and detects new sessions within about twenty seconds. Administrators retain control of the service and its recovery paths. [Abstand’s strict enforcement design](https://github.com/builder-group/abstand/blob/develop/docs/decisions/strict-enforcement-tamper-boundary.md)
+During a manual or scheduled strict session, Nomore refuses Quit from its menus and locks early ending, weaker rules and blocker removal in the app until the session ends. Puzzle-based timed access and closing the window still work. With its background item allowed, macOS runs a Nomore recovery agent that reopens the menu bar app after a force quit, crash or process kill, including a kill issued with `sudo`. The agent checks for process exit through macOS and uses a five-second fallback if the exit watch is unavailable. While Nomore is closed, it checks for new Strict sessions about every twenty seconds. Administrators retain control of the service and its recovery paths. [Abstand’s strict enforcement design](https://github.com/builder-group/abstand/blob/develop/docs/decisions/strict-enforcement-tamper-boundary.md)
 
 ## Design your unlock sequence
 
@@ -145,7 +165,11 @@ In **Blockers**, create or edit a **Reducer** profile. Set its challenge steps a
 
 The helper listens on an owner-only Unix socket at `/var/run/io.github.rezayov.nomore.sock`. A break request returns a question. Each answer includes the current question ID. Only a completed challenge can apply the stored break. The owner account controls the service through this local interface. Other users share system-wide website effects.
 
-Hosts rules cover configured domains, `www` variants and selected aliases. An HTTP or SOCKS proxy can resolve destinations separately from macOS. With Accessibility enabled, Nomore detects blocked domains and their subdomains in visible browser tabs and covers the page independently of the connection. You can leave Xray, v2rayN or a browser VPN enabled. The overlay controls interaction with the visible page and lets you close the blocked tab directly. [Abstand’s browser overlay design](https://github.com/builder-group/abstand/blob/develop/docs/decisions/window-overlays.md)
+Hosts rules cover configured domains, `www` variants and selected aliases. An HTTP or SOCKS proxy can resolve destinations separately from macOS. With Accessibility enabled, Nomore detects blocked domains and their subdomains in visible browser tabs and covers the page independently of the connection. You can leave Xray, v2rayN or a browser VPN enabled. The overlay blocks page input and lets you close the blocked tab directly. [Abstand’s browser overlay design](https://github.com/builder-group/abstand/blob/develop/docs/decisions/window-overlays.md)
+
+For covered pages, Nomore checks key codes, modifier flags and pointer positions to block page input while allowing browser shortcuts. These checks do not save typed text or a history of keystrokes.
+
+With Accessibility enabled, Nomore silences a blocked tab when the browser exposes a per-tab mute control. This uses the browser’s own controls, such as Brave’s **Mute tab** button. Muting applies to that tab’s audio.
 
 ### Use app statistics
 

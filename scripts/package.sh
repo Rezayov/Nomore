@@ -58,11 +58,19 @@ if [[ -n "${NOMORE_NOTARY_PROFILE:-}" ]]; then
   ditto --norsrc --noextattr --noqtn -c -k --keepParent "$app" "$zip"
 fi
 # Standard Installer payload. No install hooks or automatic helper activation.
-staging=$(mktemp -d "$PWD/target/pkg.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
+pkg_meta=$(mktemp -d "$PWD/target/pkg.XXXXXX")
+staging="$pkg_meta/root"
+components="$pkg_meta/components.plist"
+trap 'rm -rf "$pkg_meta"' EXIT
+mkdir -p "$staging"
 ditto --norsrc --noextattr --noqtn "$app" "$staging/Nomore.app"
 chmod -R u+rwX,go+rX,go-w "$staging/Nomore.app"
-pkgbuild --root "$staging" --install-location /Applications --ownership recommended \
+# Disable bundle relocation so Installer always writes to /Applications/Nomore.app
+# even when another copy (such as dist/Nomore.app) exists on disk.
+pkgbuild --analyze --root "$staging" "$components"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$components"
+pkgbuild --root "$staging" --component-plist "$components" --install-location /Applications \
+  --ownership recommended \
   --identifier io.github.rezayov.nomore --version "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' desktop/Info.plist)" \
   dist/Nomore.pkg
 echo "Built $app, $zip and dist/Nomore.pkg"

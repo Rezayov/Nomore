@@ -98,8 +98,15 @@ pub struct TargetResolution {
     pub daily_limit_exhausted: bool,
     pub permitted_actions: Vec<String>,
     pub contributors: Vec<ContributingRule>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // The gate needs the exact revision. Status clients already have the profile metadata.
+    #[serde(skip)]
     pub winning_profile_snapshot: Option<BlockerProfile>,
+}
+
+impl TargetResolution {
+    pub fn profile_key(&self) -> Option<(String, u64)> {
+        self.winning_profile_id.clone().zip(self.winning_profile_revision)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +333,11 @@ pub fn scheduled_any_active(rules: &Rules, at: DateTime<Local>) -> bool {
 }
 
 pub fn next_schedule_transition(rules: &Rules, at: DateTime<Local>) -> Option<i64> {
+    if rules.schema_version >= crate::SCHEMA_VERSION
+        && !rules.focus_times.iter().any(|ft| ft.enabled && !ft.paused)
+    {
+        return None;
+    }
     let active_now = scheduled_any_active(rules, at);
     let base = floor_minute(at)?;
     for m in 1..=LOOKAHEAD_MINUTES {
@@ -362,11 +374,18 @@ fn manual_covers_target(rules: &Rules, target: &str, now: i64) -> bool {
         }
         return false;
     }
-    // Legacy v1 manual session covers all enabled group items.
-    rules
-        .enabled_items(now, target.starts_with("app:"))
-        .iter()
-        .any(|item| item == target)
+    // Legacy manual sessions can outlive a temporary group choice.
+    if rules.groups.is_empty() {
+        return !target.starts_with("app:") && rules.sites.iter().any(|s| s == target);
+    }
+    rules.groups.iter().any(|group| group.enabled_at(now) && group_contains(group, target))
+}
+
+fn group_contains(group: &crate::Group, target: &str) -> bool {
+    match target.strip_prefix("app:") {
+        Some(bundle) => group.apps.iter().any(|app| app.id == bundle),
+        None => group.sites.iter().any(|site| site == target),
+    }
 }
 
 fn manual_profile(rules: &Rules) -> BlockerProfile {
@@ -435,6 +454,7 @@ fn target_coverage_and_transitions(
     target: &str,
     at: DateTime<Local>,
     daily_exhausted: bool,
+    has_schedule: bool,
 ) -> (CoverageState, Option<i64>, Option<i64>) {
     let now = at.timestamp();
     let schedule_active = target_active_in_schedules(rules, target, at);
@@ -475,6 +495,13 @@ fn target_coverage_and_transitions(
     }
 
     if !active_now {
+        // A target outside every schedule cannot start in the next eight days
+        // unless a manual session or a future Pomodoro could still cover it.
+        if !has_schedule && manual_end <= now
+            && !rules.pomodoro.as_ref().is_some_and(|p| p.started_at > now)
+        {
+            return (CoverageState::Inactive, point_transitions.into_iter().min(), None);
+        }
         // Find next start across schedules (up to 8 days).
         let mut next_start: Option<i64> = None;
         if let Some(base) = floor_minute(at) {
@@ -522,7 +549,7 @@ fn target_coverage_and_transitions(
     // (or a point transition occurs), distinct from access_available_at when another rule continues.
     let mut first_sched_change: Option<i64> = None;
     let sig_now = active_schedule_signature(rules, target, at);
-    if let Some(base) = floor_minute(at) {
+    if let Some(base) = floor_minute(at).filter(|_| has_schedule) {
         for m in 1..=LOOKAHEAD_MINUTES {
             let t = base + Duration::minutes(m);
             if active_schedule_signature(rules, target, t) != sig_now {
@@ -610,53 +637,30 @@ pub fn resolve(
     // Determine overall coverage across schedules + manual session.
     let sched_cov = schedule_coverage(rules, at);
     let manual_end = rules.manual_end(now);
-    let overall_coverage = match (sched_cov, manual_active) {
-        (CoverageState::ActiveContinuous, _) => CoverageState::ActiveContinuous,
-        (CoverageState::ActiveUntil { end: se }, true) => {
-            // If manual extends past schedule end into another active schedule window, re-check.
-            let mut combined_end = se.max(manual_end);
-            if let Some(dt) = Local.timestamp_opt(manual_end, 0).single() {
-                if let CoverageState::ActiveUntil { end: after_manual } = schedule_coverage(rules, dt) {
-                    combined_end = combined_end.max(after_manual);
-                } else if schedule_coverage(rules, dt).is_continuous() {
-                    return resolve_finish(
-                        CoverageState::ActiveContinuous,
-                        rules,
-                        at,
-                        &universe,
-                        exhausted_targets,
-                        limit_remaining_secs,
-                        active_focus_time_ids,
-                        scheduled_active,
-                        manual_active,
-                        pomo_rest_suspends_manual,
-                        is_v2,
-                    );
-                }
-            }
-            CoverageState::ActiveUntil { end: combined_end }
+    // A manual run bridges any gaps until its own end. The schedule at that
+    // instant determines whether coverage continues, without changing which
+    // rules contribute to each target right now.
+    let overall_coverage = if manual_active && !sched_cov.is_continuous() {
+        match Local.timestamp_opt(manual_end, 0).single().map(|end| schedule_coverage(rules, end)) {
+            Some(coverage) if coverage.is_active() => coverage,
+            _ => CoverageState::ActiveUntil { end: manual_end },
         }
-        (CoverageState::ActiveUntil { end }, false) => CoverageState::ActiveUntil { end },
-        (CoverageState::Inactive, true) => {
-            if let Some(dt) = Local.timestamp_opt(manual_end, 0).single() {
-                match schedule_coverage(rules, dt) {
-                    CoverageState::ActiveContinuous => CoverageState::ActiveContinuous,
-                    CoverageState::ActiveUntil { end: after } => {
-                        CoverageState::ActiveUntil { end: after }
-                    }
-                    CoverageState::Inactive => CoverageState::ActiveUntil { end: manual_end },
-                }
-            } else {
-                CoverageState::ActiveUntil { end: manual_end }
-            }
-        }
-        (CoverageState::Inactive, false) => CoverageState::Inactive,
+    } else {
+        sched_cov
     };
 
+    // Targets in the same groups follow the same calendar even across overnight
+    // ranges and exclusions. Share only within this resolution and keep each
+    // target's exceptions, manual selection and daily exhaustion distinct.
+    let scheduled_groups: BTreeSet<_> = rules.focus_times.iter()
+        .filter(|ft| ft.enabled && !ft.paused)
+        .flat_map(|ft| ft.assignments.iter().map(|a| a.group_id))
+        .collect();
+    let mut transitions = BTreeMap::new();
+    let mut group_coverage = BTreeMap::new();
     for target in universe {
         let mut contributors: Vec<ContributingRule> = Vec::new();
-        let mut seen_profiles: BTreeMap<(String, u64), usize> = BTreeMap::new();
-        let mut profile_snapshots: BTreeMap<String, BlockerProfile> = BTreeMap::new();
+        let mut profile_snapshots = BTreeMap::new();
 
         // 1. Focus time / schedule contributions
         if is_v2 {
@@ -668,26 +672,21 @@ pub fn resolve(
                     let Some(group) = rules.groups.iter().find(|g| g.id == a.group_id) else {
                         continue;
                     };
-                    let matched = if let Some(bundle) = target.strip_prefix("app:") {
-                        group.apps.iter().any(|app| app.id == bundle)
-                    } else {
-                        group.sites.iter().any(|s| s == &target)
-                    };
-                    if !matched {
+                    if !group_contains(group, &target) {
                         continue;
                     }
                     let Some(profile) = rules.profile_by_id(&a.profile_id) else {
                         continue;
                     };
                     let key = (profile.id.clone(), profile.revision);
-                    if seen_profiles.contains_key(&key) {
+                    if profile_snapshots.contains_key(&key) {
                         continue;
                     }
                     let (min_secs, wait_secs) = profile_metrics(profile);
-                    let cov = focus_time_group_coverage(ft, a.group_id, at, rules.strict_mode);
-                    let idx = contributors.len();
-                    seen_profiles.insert(key, idx);
-                    profile_snapshots.insert(profile.id.clone(), profile.clone());
+                    let cov = *group_coverage.entry((&ft.id, a.group_id)).or_insert_with(|| {
+                        focus_time_group_coverage(ft, a.group_id, at, rules.strict_mode)
+                    });
+                    profile_snapshots.insert(key, profile.clone());
                     contributors.push(ContributingRule {
                         source: "schedule".into(),
                         source_id: ft.id.clone(),
@@ -713,7 +712,7 @@ pub fn resolve(
         {
             let profile = rules.effective_profile_for_legacy();
             let (min_secs, wait_secs) = profile_metrics(&profile);
-            profile_snapshots.insert(profile.id.clone(), profile.clone());
+            profile_snapshots.insert((profile.id.clone(), profile.revision), profile.clone());
             contributors.push(ContributingRule {
                 source: "schedule".into(),
                 source_id: "legacy-schedule".into(),
@@ -736,7 +735,7 @@ pub fn resolve(
         {
             let profile = manual_profile(rules);
             let key = (profile.id.clone(), profile.revision);
-            if !seen_profiles.contains_key(&key) {
+            if !profile_snapshots.contains_key(&key) {
                 let (min_secs, wait_secs) = profile_metrics(&profile);
                 let (src, src_id, src_name) = if let Some(pomo) = &rules.pomodoro {
                     ("pomodoro", format!("pomo:{}", pomo.started_at), "Pomodoro session")
@@ -754,7 +753,7 @@ pub fn resolve(
                         "Focus session",
                     )
                 };
-                profile_snapshots.insert(profile.id.clone(), profile.clone());
+                profile_snapshots.insert(key, profile.clone());
                 contributors.push(ContributingRule {
                     source: src.into(),
                     source_id: src_id,
@@ -778,21 +777,21 @@ pub fn resolve(
         let daily_exhausted = exhausted_targets.contains(&target)
             || daily_remaining.is_some_and(|rem| rem == 0);
 
-        let (coverage, next_rule_change, access_available_at) =
-            target_coverage_and_transitions(rules, &target, at, daily_exhausted);
-
-        let active_break_end = {
-            let whole = (rules.break_until > now).then_some(rules.break_until);
-            let site = rules
-                .site_breaks
-                .get(&target)
-                .copied()
-                .filter(|&t| t > now);
-            match (whole, site) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            }
+        let (coverage, next_rule_change, access_available_at) = if is_v2 && !rules.groups.is_empty() {
+            let groups: Vec<_> = rules.groups.iter()
+                .filter(|g| group_contains(g, &target))
+                .map(|g| g.id)
+                .collect();
+            let has_schedule = groups.iter().any(|id| scheduled_groups.contains(id));
+            let key = (
+                groups, rules.manual_targets.contains(&target), daily_exhausted,
+                rules.site_breaks.get(&target).copied().filter(|end| *end > now),
+            );
+            *transitions.entry(key).or_insert_with(|| {
+                target_coverage_and_transitions(rules, &target, at, daily_exhausted, has_schedule)
+            })
+        } else {
+            target_coverage_and_transitions(rules, &target, at, daily_exhausted, true)
         };
 
         // Determine winner using Section 5 contract:
@@ -840,6 +839,17 @@ pub fn resolve(
         let has_complete_ban = winner.is_some_and(|w| w.mode == BlockerMode::CompleteBan);
         let unrestricted = contributors.is_empty() && !daily_exhausted;
 
+        let matches_profile = |(id, rev): &(String, u64)| {
+            winner.is_some_and(|w| w.profile_id == *id && w.profile_revision == *rev)
+        };
+        let whole_break = (rules.break_until > now && rules.whole_break_profiles.as_ref()
+            .is_none_or(|profiles| profiles.get(&target).is_some_and(matches_profile)))
+            .then_some(rules.break_until);
+        let site_break = rules.site_breaks.get(&target).copied().filter(|&end| {
+            end > now && rules.site_break_profiles.get(&target).is_none_or(matches_profile)
+        });
+        let active_break_end = whole_break.max(site_break);
+
         let (blocked, access_available, reason, permitted_actions) = if daily_exhausted {
             exhausted_out.push(target.clone());
             (
@@ -882,7 +892,9 @@ pub fn resolve(
             }
         }
 
-        let winning_snapshot = winner.and_then(|w| profile_snapshots.get(&w.profile_id).cloned());
+        let winning_snapshot = winner.and_then(|w| {
+            profile_snapshots.remove(&(w.profile_id.clone(), w.profile_revision))
+        });
 
         targets_out.push(TargetResolution {
             target,
@@ -902,7 +914,7 @@ pub fn resolve(
             coverage,
             next_rule_change,
             access_available_at,
-            break_until: if has_complete_ban || daily_exhausted {
+            break_until: if has_complete_ban || daily_exhausted || unrestricted {
                 None
             } else {
                 active_break_end
@@ -951,44 +963,6 @@ pub fn resolve(
         targets: targets_out,
         reporting_period_label,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_finish(
-    overall_coverage: CoverageState,
-    rules: &Rules,
-    at: DateTime<Local>,
-    universe: &BTreeSet<String>,
-    exhausted_targets: &BTreeSet<String>,
-    limit_remaining_secs: &BTreeMap<String, u64>,
-    active_focus_time_ids: Vec<String>,
-    scheduled_active: bool,
-    manual_active: bool,
-    _pomo_rest_suspends_manual: bool,
-    is_v2: bool,
-) -> ResolutionSnapshot {
-    // Re-run target resolution using the confirmed continuous overall coverage.
-    let mut temp_rules = rules.clone();
-    temp_rules.focus_until = 0;
-    temp_rules.pomodoro = None;
-    let mut snap = resolve(&temp_rules, at, exhausted_targets, limit_remaining_secs);
-    // Preserve full manual state when building snapshot via direct call fallback.
-    let _ = (universe, is_v2);
-    snap.coverage = overall_coverage;
-    snap.strict_active = rules.strict_mode && overall_coverage.is_active();
-    snap.strict_continuous = rules.strict_mode && overall_coverage.is_continuous();
-    snap.strict_until = if snap.strict_active {
-        overall_coverage.end_timestamp()
-    } else {
-        None
-    };
-    snap.active_focus_time_ids = active_focus_time_ids;
-    snap.scheduled_active = scheduled_active;
-    snap.manual_active = manual_active;
-    snap.reporting_period_label = overall_coverage
-        .is_continuous()
-        .then(|| "Today".to_owned());
-    snap
 }
 
 /// Computes the stable reporting/session ID.
@@ -1182,6 +1156,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_calendars_preserve_each_targets_exceptions() {
+        let at = Local.with_ymd_and_hms(2026, 11, 9, 10, 0, 5).unwrap();
+        let mut rules = deep_work_rules();
+        rules.groups.push(Group {
+            id: 4,
+            name: "Unscheduled".into(),
+            sites: vec!["a.test".into(), "b.test".into(), "c.test".into()],
+            apps: vec![],
+            enabled: true,
+            session_choice: None,
+            choice_until: 0,
+        });
+        rules.groups[1].sites.push("video.test".into());
+        rules.site_breaks.insert("youtube.com".into(), at.timestamp() + 17);
+        let exhausted = BTreeSet::from(["c.test".to_string()]);
+        for manual in [false, true] {
+            if manual {
+                rules.focus_until = at.timestamp() + 90;
+                rules.manual_targets = vec!["a.test".into()];
+            }
+            let snap = resolve(&rules, at, &exhausted, &BTreeMap::new());
+            for t in snap.targets {
+                let reference = target_coverage_and_transitions(
+                    &rules, &t.target, at, exhausted.contains(&t.target), true,
+                );
+                assert_eq!(
+                    (t.coverage, t.next_rule_change, t.access_available_at),
+                    reference, "target {} with manual={manual}", t.target,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn deep_work_lunch_gap_and_24_7_overlap_match_spec() {
         let r = deep_work_rules();
         // Monday 10:00 — Deep work active + Everyday active
@@ -1211,6 +1219,88 @@ mod tests {
         assert!(yt12.unrestricted);
         let sl12 = snap12.targets.iter().find(|t| t.target == "slack.com").unwrap();
         assert!(sl12.unrestricted);
+    }
+
+    #[test]
+    fn exam_ban_over_daily_reducer_blocks_shared_site_and_app_then_restores_wait() {
+        let start = Local.with_ymd_and_hms(2026, 11, 9, 12, 15, 0).unwrap();
+        let mut r = deep_work_rules();
+        r.focus_times.truncate(1);
+        r.groups[0].enabled = false;
+        r.groups[0].apps.push(crate::MacApp { id: "org.example.Social".into(), name: "Social".into() });
+        let app = "app:org.example.Social";
+        let action = serde_json::from_value(serde_json::json!({
+            "type": "startManualSession", "kind": "pomodoro", "groupIds": [1],
+            "profileId": "complete-ban", "focusMinutes": 25, "breakMinutes": 5,
+            "sessions": 2, "blockDuringRest": false
+        })).unwrap();
+        r.apply(action, start.timestamp()).unwrap();
+        for (minute, banned) in [(0, true), (25, false), (30, true), (55, false)] {
+            let at = start + Duration::minutes(minute);
+            let snap = resolve(&r, at, &BTreeSet::new(), &BTreeMap::new());
+            assert_eq!(snap.active_focus_time_ids, ["everyday"]);
+            assert!(snap.blocked_sites.contains(&"x.com".to_owned()));
+            assert_eq!(snap.blocked_apps, [app]);
+            for target in ["x.com", app] {
+                let t = snap.targets.iter().find(|t| t.target == target).unwrap();
+                if banned {
+                    assert_eq!(t.reason.as_deref(), Some("completeBan"));
+                    assert!(t.break_until.is_none());
+                    assert!(!t.permitted_actions.iter().any(|a| a == "unlock"));
+                } else {
+                    assert_eq!(t.reason.as_deref(), Some("reducer"));
+                    assert_eq!(t.winning_minimum_secs, Some(15));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_schedule_interrupts_only_conflicting_grants_in_either_order() {
+        let at = Local.with_ymd_and_hms(2026, 11, 9, 8, 59, 0).unwrap();
+        for whole in [true, false] {
+            let mut r = deep_work_rules();
+            r.groups[1].sites.push("x.com".into());
+            r.groups[1].apps.push(crate::MacApp { id: "org.example.app".into(), name: "App".into() });
+            r.focus_times[0].assignments.push(FocusAssignment { group_id: 2, profile_id: "everyday-15".into() });
+            r.focus_times[1].assignments.retain(|a| a.group_id != 3);
+            r.groups[0].sites.retain(|s| s == "x.com");
+            r.groups[2].sites.push("unaffected.test".into());
+            r.focus_times[0].assignments.push(FocusAssignment { group_id: 3, profile_id: "everyday-15".into() });
+            let keys = ["x.com", "app:org.example.app", "unaffected.test"];
+            if whole {
+                r.apply(crate::Action::Break { minutes: 5, site: None }, at.timestamp()).unwrap();
+            } else {
+                for key in keys {
+                    r.apply(crate::Action::Break { minutes: 5, site: Some(key.into()) }, at.timestamp()).unwrap();
+                }
+            }
+            let mut r: Rules = serde_json::from_value(serde_json::to_value(r).unwrap()).unwrap();
+            for _ in 0..2 {
+                let snap = resolve(&r, at + Duration::minutes(1), &BTreeSet::new(), &BTreeMap::new());
+                let rule = |key| snap.targets.iter().find(|t| t.target == key).unwrap();
+                assert_eq!(rule(keys[0]).reason.as_deref(), Some("completeBan"));
+                assert_eq!(rule(keys[1]).winning_profile_id.as_deref(), Some("study-sudoku"));
+                assert!(rule(keys[1]).blocked);
+                assert_eq!(rule(keys[2]).reason.as_deref(), Some("break"));
+                r.focus_times.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_manual_revision_cannot_replace_stronger_schedule_challenge() {
+        let mut r = deep_work_rules();
+        let at = Local.with_ymd_and_hms(2026, 11, 9, 12, 15, 0).unwrap();
+        r.focus_until = at.timestamp() + 1800;
+        r.manual_group_ids = vec![1];
+        r.manual_profile_snapshot = Some(r.profiles[0].clone());
+        r.profiles[0] = wait_profile("everyday-15", "Updated", 45);
+        r.profiles[0].revision = 2;
+        let snap = resolve(&r, at, &BTreeSet::new(), &BTreeMap::new());
+        let target = snap.targets.iter().find(|t| t.target == "x.com").unwrap();
+        assert_eq!(target.winning_minimum_secs, Some(45));
+        assert_eq!(target.winning_profile_snapshot.as_ref(), Some(&r.profiles[0]));
     }
 
     #[test]

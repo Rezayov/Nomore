@@ -99,7 +99,7 @@ function Access({
         <b>{item.name}</b>
         <p>
           {allowed
-            ? (until >= sessionEnd
+            ? (sessionEnd && until >= sessionEnd
                 ? "Session ends at "
                 : "Blocking resumes at ") + clock(until)
             : "Request timed access"}
@@ -136,6 +136,7 @@ function Access({
 
 export function SessionGroups({
   state,
+  accessOptions,
   active,
   busy,
   act,
@@ -151,7 +152,8 @@ export function SessionGroups({
   const now = state.now;
   return (
     <section className="session-groups">
-      <h2>What to block</h2>
+      <h2>Groups</h2>
+      <p className="group-scope-note">Switches set session defaults. Scheduled groups and running sessions keep their own rules.</p>
       {groups.map((g) => {
         const Icon = groupIcon(g.name),
           on = enabled(g, now);
@@ -179,7 +181,7 @@ export function SessionGroups({
               </button>
               <Switch
                 size="1"
-                aria-label={"Block " + g.name}
+                aria-label={"Include " + g.name + " by default"}
                 checked={on}
                 disabled={busy || state.needsUpdate}
                 onCheckedChange={(enabled) =>
@@ -193,24 +195,28 @@ export function SessionGroups({
             {expanded === g.id && (
               <div className="group-body">
                 {entries(g).map((item) => {
-                  const available =
-                    active &&
-                    groups.some(
-                      (other) =>
-                        enabled(other, now) &&
-                        entries(other).some((x) => x.key === item.key),
-                    );
+                  const rule = accessOptions.targets.get(item.key);
+                  const label = rule?.dailyLimitExhausted ? "Daily limit reached"
+                    : rule?.winningMode === "completeBan"
+                      ? `${rule.winningProfileName} · Complete ban` : rule?.winningProfileName;
+                  const until = state.rules.siteBreaks[item.key] || 0;
+                  const canManage = rule ? rule.reason === "break" && until > now : active && until > now;
+                  const available = state.ready && !state.problem &&
+                    (canManage || accessOptions.unlockable.includes(item.key));
                   return (
                     <div className="group-item" key={item.key}>
                       <IdentityIcon site={item.key} appId={item.app ? item.key.slice(4) : undefined} />
                       <span>{item.name}</span>
                       {item.app && <small>Mac app</small>}
                       <div className="item-end">
+                        {label && state.ready && !state.problem && (
+                          <small title={rule.winReason}>{label}</small>
+                        )}
                         {available ? (
                           <Access
                             {...{ item, now, clock, act, busy }}
                             sessionEnd={state.sessionEnd}
-                            until={state.rules.siteBreaks[item.key] || 0}
+                            until={canManage ? until : 0}
                             open={access === item.key}
                             setOpen={(value) =>
                               setAccess(value ? item.key : null)
